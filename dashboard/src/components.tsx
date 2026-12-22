@@ -55,6 +55,7 @@ export function VisitorTags({ v, isMe }: { v: Visitor; isMe: boolean }) {
 }
 
 export function Time({ time, mode = 'relative' }: { time: number; mode?: 'relative' | 'time' | 'datetime' }) {
+  if (!Number.isFinite(time)) return <span className="time dim">unknown time</span>;
   const full = new Date(time).toLocaleString();
   const text = mode === 'relative' ? relative(time) : mode === 'time' ? fmtTime(time) : fmtDateTime(time);
   return <time className="time" dateTime={new Date(time).toISOString()} title={full}>{text}</time>;

@@ -19,7 +19,7 @@ const geoCache = {};
 // ---------------------------------------------------------------------------
 
 function verifyToken(token) {
-    if (!token) return { valid: false, error: 'No token provided' };
+    if (!token || !TOKEN_SECRET) return { valid: false, error: 'No token provided' };
 
     const parts = token.split('.');
     if (parts.length !== 2) return { valid: false, error: 'Invalid token format' };
@@ -31,13 +31,15 @@ function verifyToken(token) {
         .update(payloadBase64)
         .digest('base64url');
 
-    if (signature !== expectedSignature) {
+    const given = crypto.createHash('sha256').update(signature).digest();
+    const wanted = crypto.createHash('sha256').update(expectedSignature).digest();
+    if (!crypto.timingSafeEqual(given, wanted)) {
         return { valid: false, error: 'Invalid signature' };
     }
 
     try {
         const payload = JSON.parse(Buffer.from(payloadBase64, 'base64url').toString());
-        if (Date.now() > payload.exp) {
+        if (typeof payload.exp !== 'number' || Date.now() > payload.exp) {
             return { valid: false, error: 'Token expired' };
         }
         return { valid: true, payload };
@@ -75,10 +77,31 @@ async function queryAll(params) {
     return items;
 }
 
+const EVENT_TYPES = new Set([
+    'visit', 'command', 'chat',
+    'win-visit', 'win-click', 'win-window', 'win-chat', 'win-cv', 'win-session'
+]);
+
+// A stored record counts as an event only if it has a known type and a real
+// date. Anything else in the table is ignored, so one bad record cannot break
+// the dashboard.
+function isEvent(item) {
+    return !!item
+        && EVENT_TYPES.has(item.type)
+        && typeof item.timestamp === 'string'
+        && !Number.isNaN(Date.parse(item.timestamp));
+}
+
+function text(value, max = 8000) {
+    if (typeof value === 'string') return value.slice(0, max);
+    if (typeof value === 'number') return String(value);
+    return '';
+}
+
 // All log events (excludes the persisted geo records)
 async function scanEvents(extraParams = {}) {
     const items = await scanAll({ TableName: TABLE_NAME, ...extraParams });
-    return items.filter(i => i.type !== 'geo');
+    return items.filter(isEvent);
 }
 
 // ---------------------------------------------------------------------------
@@ -292,35 +315,35 @@ function toNumber(value) {
 
 function normaliseEvent(item) {
     const base = {
-        id: item.pk,
+        id: text(item.pk, 200),
         ts: item.timestamp,
         ip: isPublicIp(item.ip) ? item.ip : 'unknown',
         site: WIN_TYPES.has(item.type) ? 'win95' : 'terminal',
         type: item.type,
-        sessionId: item.sessionId || undefined
+        sessionId: text(item.sessionId, 64) || undefined
     };
     switch (item.type) {
         case 'visit':
-            return { ...base, userAgent: item.userAgent || undefined };
+            return { ...base, userAgent: text(item.userAgent, 400) || undefined };
         case 'command':
-            return { ...base, command: item.command ?? '' };
+            return { ...base, command: text(item.command) };
         case 'chat':
         case 'win-chat':
-            return { ...base, userMessage: item.userMessage ?? '', botResponse: item.botResponse ?? '' };
+            return { ...base, userMessage: text(item.userMessage), botResponse: text(item.botResponse) };
         case 'win-visit':
             return {
                 ...base,
-                userAgent: item.userAgent || undefined,
-                referrer: item.referrer || undefined,
+                userAgent: text(item.userAgent, 400) || undefined,
+                referrer: text(item.referrer, 300) || undefined,
                 screenWidth: toNumber(item.screenWidth),
                 screenHeight: toNumber(item.screenHeight)
             };
         case 'win-click':
-            return { ...base, element: item.element || 'unknown', target: item.target || item.action || '' };
+            return { ...base, element: text(item.element, 100) || 'unknown', target: text(item.target, 200) || text(item.action, 100) };
         case 'win-window':
-            return { ...base, appName: item.appName || 'unknown', action: item.action || '' };
+            return { ...base, appName: text(item.appName, 100) || 'unknown', action: text(item.action, 100) };
         case 'win-cv':
-            return { ...base, action: item.action || '', pageNumber: toNumber(item.pageNumber) };
+            return { ...base, action: text(item.action, 100), pageNumber: toNumber(item.pageNumber) };
         case 'win-session':
             return { ...base, durationMs: toNumber(item.durationMs) ?? toNumber(item.duration) ?? 0 };
         default:
@@ -351,8 +374,8 @@ async function getGuestbook() {
             entries: entries
                 .map(e => ({
                     id: e.id,
-                    name: e.name ?? '',
-                    message: e.message ?? '',
+                    name: text(e.name, 200),
+                    message: text(e.message, 4000),
                     ts: e.timestamp || e.sk,
                     ip: isPublicIp(e.ip) ? e.ip : 'unknown',
                     approved: e.approved !== false,
@@ -373,7 +396,7 @@ async function getDashboard() {
         getGuestbook()
     ]);
 
-    const rawEvents = allItems.filter(i => i.type !== 'geo' && i.timestamp);
+    const rawEvents = allItems.filter(isEvent);
 
     // The terminal logs each chat message twice: as a chat record and as a
     // command "[chat] …". Keep only the chat record.
@@ -542,7 +565,7 @@ async function getChats(params) {
 async function getWinChats(params) {
     const limit = parseInt(params.limit) || 100;
     const allItems = await scanAll({ TableName: TABLE_NAME });
-    const items = allItems.filter(i => i.type === 'win-chat');
+    const items = allItems.filter(i => isEvent(i) && i.type === 'win-chat');
     const sessions = groupChatSessions(items).slice(0, limit);
     const geo = await resolveGeo(sessions.map(s => s.ip), allItems);
     sessions.forEach(session => { session.location = geo[session.ip] || null; });
@@ -556,7 +579,7 @@ async function getVisitorActivity(params) {
     }
 
     const allItems = await scanAll({ TableName: TABLE_NAME });
-    const items = allItems.filter(i => i.type !== 'geo' && i.ip === ip);
+    const items = allItems.filter(i => isEvent(i) && i.ip === ip);
     items.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
 
     const geo = await resolveGeo([ip], allItems);
@@ -596,7 +619,7 @@ async function getVisitorActivity(params) {
 
 async function getVisitors() {
     const allItems = await scanAll({ TableName: TABLE_NAME });
-    const items = allItems.filter(i => i.type !== 'geo');
+    const items = allItems.filter(isEvent);
 
     const ipMap = {};
     items.forEach(item => {
