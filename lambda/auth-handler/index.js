@@ -1,7 +1,11 @@
 const crypto = require('crypto');
 
-// Password hash (SHA-256 of the password) - stored securely
+// Preferred: PASSWORD_SCRYPT = "<salt hex>:<scrypt hash hex>", made with
+// `node set-password.js`. PASSWORD_HASH (plain SHA-256) is the older format
+// and is only used while PASSWORD_SCRYPT is not set.
+const PASSWORD_SCRYPT = process.env.PASSWORD_SCRYPT;
 const PASSWORD_HASH = process.env.PASSWORD_HASH;
+const MAX_PASSWORD_LENGTH = 200;
 // Secret key for signing tokens - stored in env vars
 const TOKEN_SECRET = process.env.TOKEN_SECRET;
 // Token validity in hours
@@ -14,8 +18,23 @@ const headers = {
     'Content-Type': 'application/json'
 };
 
-function hashPassword(password) {
-    return crypto.createHash('sha256').update(password).digest('hex');
+// Compare two strings without leaking where they differ.
+function safeEqual(a, b) {
+    const ha = crypto.createHash('sha256').update(String(a)).digest();
+    const hb = crypto.createHash('sha256').update(String(b)).digest();
+    return crypto.timingSafeEqual(ha, hb);
+}
+
+function passwordMatches(password) {
+    if (PASSWORD_SCRYPT) {
+        const [saltHex, hashHex] = PASSWORD_SCRYPT.split(':');
+        if (!saltHex || !hashHex) return false;
+        const expected = Buffer.from(hashHex, 'hex');
+        const actual = crypto.scryptSync(password, Buffer.from(saltHex, 'hex'), expected.length);
+        return crypto.timingSafeEqual(actual, expected);
+    }
+    if (!PASSWORD_HASH) return false;
+    return safeEqual(crypto.createHash('sha256').update(password).digest('hex'), PASSWORD_HASH);
 }
 
 function generateToken() {
@@ -35,7 +54,7 @@ function generateToken() {
 }
 
 function verifyToken(token) {
-    if (!token) return { valid: false, error: 'No token provided' };
+    if (!token || typeof token !== 'string') return { valid: false, error: 'No token provided' };
 
     const parts = token.split('.');
     if (parts.length !== 2) return { valid: false, error: 'Invalid token format' };
@@ -48,14 +67,14 @@ function verifyToken(token) {
         .update(payloadBase64)
         .digest('base64url');
 
-    if (signature !== expectedSignature) {
+    if (!safeEqual(signature, expectedSignature)) {
         return { valid: false, error: 'Invalid signature' };
     }
 
     // Decode and check expiration
     try {
         const payload = JSON.parse(Buffer.from(payloadBase64, 'base64url').toString());
-        if (Date.now() > payload.exp) {
+        if (typeof payload.exp !== 'number' || Date.now() > payload.exp) {
             return { valid: false, error: 'Token expired' };
         }
         return { valid: true, payload };
@@ -79,7 +98,7 @@ exports.handler = async (event) => {
             const body = JSON.parse(event.body || '{}');
             const { password } = body;
 
-            if (!password) {
+            if (!password || typeof password !== 'string' || password.length > MAX_PASSWORD_LENGTH) {
                 return {
                     statusCode: 400,
                     headers,
@@ -87,10 +106,9 @@ exports.handler = async (event) => {
                 };
             }
 
-            const passwordHash = hashPassword(password);
-
-            if (passwordHash !== PASSWORD_HASH) {
-                // Add small delay to prevent brute force
+            if (!passwordMatches(password)) {
+                // Slows a single caller down. The real limit on guessing is the
+                // API Gateway throttle on this route.
                 await new Promise(r => setTimeout(r, 1000));
                 return {
                     statusCode: 401,

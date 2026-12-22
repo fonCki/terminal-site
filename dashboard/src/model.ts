@@ -64,8 +64,10 @@ export function buildFeed(data: DashboardResponse): FeedEvent[] {
       guestbook: g,
     });
   });
-  feed.sort((a, b) => b.time - a.time);
-  return feed;
+  // A record without a real date cannot be placed on the timeline
+  const dated = feed.filter(e => Number.isFinite(e.time));
+  dated.sort((a, b) => b.time - a.time);
+  return dated;
 }
 
 // ---------------------------------------------------------------------------
