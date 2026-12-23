@@ -149,7 +149,9 @@ async function getPublicEntries() {
         const result = await docClient.send(new QueryCommand({
             TableName: TABLE_NAME,
             KeyConditionExpression: 'pk = :pk',
-            FilterExpression: '(attribute_not_exists(approved) OR approved = :yes) AND (attribute_not_exists(hidden) OR hidden = :no)',
+            // "hidden" is a reserved word in DynamoDB, so both names go through placeholders
+            FilterExpression: '(attribute_not_exists(#approved) OR #approved = :yes) AND (attribute_not_exists(#hidden) OR #hidden = :no)',
+            ExpressionAttributeNames: { '#approved': 'approved', '#hidden': 'hidden' },
             ExpressionAttributeValues: { ':pk': 'entry', ':yes': true, ':no': false },
             ScanIndexForward: false,
             Limit: 100,
@@ -187,7 +189,8 @@ async function moderate(key, decision) {
         await docClient.send(new UpdateCommand({
             TableName: TABLE_NAME,
             Key: { pk: 'entry', sk: key },
-            UpdateExpression: 'SET approved = :approved, hidden = :hidden, moderatedAt = :now',
+            UpdateExpression: 'SET #approved = :approved, #hidden = :hidden, moderatedAt = :now',
+            ExpressionAttributeNames: { '#approved': 'approved', '#hidden': 'hidden' },
             ConditionExpression: 'attribute_exists(pk)',
             ExpressionAttributeValues: {
                 ':approved': decision === 'approve',
