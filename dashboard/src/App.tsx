@@ -143,7 +143,7 @@ function App() {
             {t.icon} {t.label}
             {model && t.id === 'chats' && <span className="pill">{model.threads.length}</span>}
             {model && t.id === 'visitors' && <span className="pill">{model.visitors.length}</span>}
-            {data && t.id === 'guestbook' && <span className="pill">{data.guestbook.entries.filter(e => !e.seed).length}</span>}
+            {data && t.id === 'guestbook' && <span className="pill">{data.guestbook.entries.filter(e => !e.seed && !e.approved && !e.hidden).length || data.guestbook.entries.filter(e => !e.seed).length}</span>}
           </button>
         ))}
       </nav>
@@ -161,8 +161,8 @@ function App() {
             {tab === 'activity' && <ActivityView feed={model.feed} common={common} />}
             {tab === 'visitors' && <VisitorsView visitors={model.visitors} selectedIp={selectedIp} common={common} toggleMe={toggleMe} />}
             {tab === 'chats' && <ChatsView threads={model.threads} selectedIp={selectedIp} common={common} onSelect={setSelectedIp} />}
-            {tab === 'guestbook' && <GuestbookView entries={data.guestbook.entries} visitorCount={data.guestbook.visitorCount} error={data.guestbook.error} common={common} />}
-            {tab === 'stats' && <StatsView stats={model.stats} feedCount={model.feed.length} generatedAt={data.generatedAt} />}
+            {tab === 'guestbook' && <GuestbookView entries={data.guestbook.entries} visitorCount={data.guestbook.visitorCount} error={data.guestbook.error} common={common} onChanged={fetchData} />}
+            {tab === 'stats' && <StatsView stats={model.stats} feedCount={model.feed.length} generatedAt={data.generatedAt} truncated={data.truncated === true} />}
           </>
         )}
       </main>

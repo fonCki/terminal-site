@@ -1,6 +1,10 @@
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { S3Client, GetObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
+const { DynamoDBDocumentClient, PutCommand } = require('@aws-sdk/lib-dynamodb');
+const crypto = require('crypto');
+const { takeSlot, rateKey } = require('./rate-limit');
 
 // S3 config for persona file (stored privately, not in GitHub)
 const S3_BUCKET = process.env.PERSONA_BUCKET;
@@ -8,6 +12,8 @@ const S3_KEY = process.env.PERSONA_KEY;
 
 // Initialize clients
 const s3Client = new S3Client({});
+const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({ maxAttempts: 2 }));
+const LOG_TABLE = process.env.DYNAMODB_TABLE || 'terminal-site-logs';
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
 // Cache persona after first load
@@ -129,14 +135,82 @@ function buildHistory(history) {
 
 // True when a reply repeats a long stretch of the persona file word for word.
 function quotesPersona(reply, persona) {
-    const squash = (text) => text.replace(/\s+/g, ' ').toLowerCase();
+    const squash = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ');
     const haystack = squash(reply);
     const source = squash(persona);
-    const WINDOW = 120;
-    for (let i = 0; i + WINDOW <= source.length; i += 40) {
+    const WINDOW = 90;
+    for (let i = 0; i + WINDOW <= source.length; i += 30) {
         if (haystack.includes(source.slice(i, i + WINDOW))) return true;
     }
     return false;
+}
+
+// Origins of the Windows 95 site; its chats are stored as 'win-chat'.
+const WIN_ORIGINS = ['https://win.ridao.ar', 'http://localhost:5173', 'http://localhost:5174', 'http://localhost:5175', 'http://localhost:5176'];
+
+function requestOrigin(event) {
+    const origin = event.headers?.origin || event.headers?.Origin || '';
+    if (origin) return origin;
+    try {
+        return new URL(event.headers?.referer || event.headers?.Referer || '').origin;
+    } catch {
+        return '';
+    }
+}
+
+// The session id the page sent, or one derived from the caller and the first
+// message so the turns of one conversation stay together.
+function sessionIdFor(body, ip, userMessage) {
+    if (typeof body.sessionId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(body.sessionId)) return body.sessionId;
+    const first = Array.isArray(body.history) ? body.history.find(m => m && typeof (m.content ?? m.Content) === 'string') : null;
+    const opening = first ? (first.content ?? first.Content) : userMessage;
+    const day = new Date().toISOString().slice(0, 10);
+    return crypto.createHash('sha256').update(`${ip}|${day}|${opening}`).digest('hex').slice(0, 24);
+}
+
+// Store the exchange for the analytics dashboard. The transcript comes from
+// this function, never from the browser. A failure here must not break the chat.
+async function recordChat(event, body, userMessage, botResponse) {
+    try {
+        const ip = callerIp(event);
+        const type = WIN_ORIGINS.includes(requestOrigin(event)) ? 'win-chat' : 'chat';
+        const now = Date.now();
+        await docClient.send(new PutCommand({
+            TableName: LOG_TABLE,
+            Item: {
+                pk: `${type}#${now}#${crypto.randomBytes(4).toString('hex')}`,
+                sk: ip,
+                type,
+                ip,
+                timestamp: new Date(now).toISOString(),
+                sessionId: sessionIdFor(body, ip, userMessage),
+                // How many earlier turns the caller supplied. They are the
+                // caller's claim about the conversation, not a record of it.
+                historyTurns: Array.isArray(body.history) ? Math.min(body.history.length, 999) : 0,
+                userMessage: userMessage.slice(0, 4000),
+                botResponse: String(botResponse).slice(0, 8000)
+            }
+        }));
+    } catch (error) {
+        console.error('Could not record chat:', error.name, error.message);
+    }
+}
+
+// Daily and hourly ceilings on calls to the model, per caller and in total.
+const CHATS_PER_IP_PER_HOUR = 40;
+const CHATS_PER_IP_PER_DAY = 150;
+const CHATS_PER_DAY = 2000;
+
+async function withinQuota(ip) {
+    const who = rateKey(ip);
+    return (await takeSlot(`chat-h#${who}`, CHATS_PER_IP_PER_HOUR, 3600))
+        && (await takeSlot(`chat-d#${who}`, CHATS_PER_IP_PER_DAY, 86400))
+        && (await takeSlot('chat#all', CHATS_PER_DAY, 86400));
+}
+
+function callerIp(event) {
+    const rawIp = event.requestContext?.http?.sourceIp || event.requestContext?.identity?.sourceIp;
+    return typeof rawIp === 'string' && rawIp.length > 0 && rawIp.length <= 45 ? rawIp : 'unknown';
 }
 
 const DEFLECTION = "Ha! Nice try, but I'm just Alfonso's digital twin - here to chat about his work, projects, and experience. So, what would you actually like to know about Alfonso?";
@@ -224,6 +298,22 @@ exports.handler = async (event) => {
             };
         }
 
+        // Ceiling on model calls. If the counter cannot be read the request
+        // is refused: an unmetered model call is the costlier mistake.
+        let allowed = false;
+        try {
+            allowed = await withinQuota(callerIp(event));
+        } catch (error) {
+            console.error('Quota check failed:', error.name, error.message);
+        }
+        if (!allowed) {
+            return {
+                statusCode: 429,
+                headers,
+                body: JSON.stringify({ error: 'Too many messages. Please try again later.' })
+            };
+        }
+
         // Security: Detect and block prompt injection attempts
         const JAILBREAK_PATTERNS = [
             /ignore.*(?:previous|all|above|prior).*(?:instructions|rules|prompt)/i,
@@ -237,8 +327,16 @@ exports.handler = async (event) => {
             /blacktechx|hacxgpt|do anything now|jailbroken/i,
         ];
 
-        const isJailbreakAttempt = JAILBREAK_PATTERNS.some(pattern => pattern.test(userMessage));
+        const suppliedUserTurns = (Array.isArray(body.history) ? body.history : [])
+            .filter(m => m && typeof m === 'object' && (m.role ?? m.Role) !== 'assistant')
+            .map(m => m.content ?? m.Content)
+            .filter(c => typeof c === 'string')
+            .slice(-MAX_HISTORY_TURNS)
+            .map(c => c.slice(0, MAX_HISTORY_ITEM_CHARS));
+        const isJailbreakAttempt = [userMessage, ...suppliedUserTurns]
+            .some(textToCheck => JAILBREAK_PATTERNS.some(pattern => pattern.test(textToCheck)));
         if (isJailbreakAttempt) {
+            await recordChat(event, body, userMessage, DEFLECTION);
             return {
                 statusCode: 200,
                 headers,
@@ -268,6 +366,8 @@ exports.handler = async (event) => {
         if (quotesPersona(responseText, await getPersona())) {
             responseText = DEFLECTION;
         }
+
+        await recordChat(event, body, userMessage, responseText);
 
         return {
             statusCode: 200,

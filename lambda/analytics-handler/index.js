@@ -194,11 +194,11 @@ async function resolveGeo(ips, allItems) {
     const result = {};
     const missing = [];
 
-    const persisted = {};
+    const persisted = Object.create(null);
     allItems.forEach(item => {
         if (item.type === 'geo' && item.ip && item.location) persisted[item.ip] = item.location;
     });
-    const stored = {};
+    const stored = Object.create(null);
     allItems.forEach(item => {
         if (item.type !== 'geo' && item.location && item.ip && !stored[item.ip]) stored[item.ip] = normaliseGeo(item.location);
     });
@@ -213,11 +213,14 @@ async function resolveGeo(ips, allItems) {
     if (missing.length > 0) {
         const looked = await lookupGeoBatch(missing);
         for (const ip of missing) {
-            const loc = looked[ip] || stored[ip] || null;
-            if (loc) {
-                result[ip] = loc;
-                geoCache[ip] = loc;
-                await persistGeo(ip, loc);
+            // Only a location we looked up ourselves is kept for good. The one
+            // a browser reported is shown as a fallback and never saved.
+            if (looked[ip]) {
+                result[ip] = looked[ip];
+                geoCache[ip] = looked[ip];
+                await persistGeo(ip, looked[ip]);
+            } else if (stored[ip]) {
+                result[ip] = stored[ip];
             }
         }
     }
@@ -374,11 +377,13 @@ async function getGuestbook() {
             entries: entries
                 .map(e => ({
                     id: e.id,
+                    key: text(e.sk, 40),
                     name: text(e.name, 200),
                     message: text(e.message, 4000),
                     ts: e.timestamp || e.sk,
                     ip: isPublicIp(e.ip) ? e.ip : 'unknown',
                     approved: e.approved !== false,
+                    hidden: e.hidden === true,
                     // The 90s-style seed entries were written by hand, not by visitors
                     seed: typeof e.id === 'string' && e.id.startsWith('90s-entry-')
                 }))
@@ -389,6 +394,8 @@ async function getGuestbook() {
         return { visitorCount: 0, entries: [], error: e.message };
     }
 }
+
+const MAX_EVENT_BYTES = 3.5 * 1024 * 1024;
 
 async function getDashboard() {
     const [allItems, guestbook] = await Promise.all([
@@ -404,7 +411,7 @@ async function getDashboard() {
 
     // The Win95 site fires the session-end event more than once per session.
     // Keep one win-session per sessionId, with the longest duration.
-    const sessionEnds = {};
+    const sessionEnds = Object.create(null);
     const events = [];
     filtered.forEach(item => {
         if (item.type === 'win-session' && item.sessionId) {
@@ -419,6 +426,17 @@ async function getDashboard() {
 
     events.sort((a, b) => new Date(b.ts) - new Date(a.ts));
 
+    // A Lambda response is limited to 6 MB. Keep the newest events that fit
+    // well inside that, so a large table can never break the dashboard.
+    let bytes = 0;
+    let kept = events.length;
+    for (let i = 0; i < events.length; i++) {
+        bytes += Buffer.byteLength(JSON.stringify(events[i])) + 1;
+        if (bytes > MAX_EVENT_BYTES) { kept = i; break; }
+    }
+    const truncated = kept < events.length;
+    events.length = kept;
+
     const ips = new Set();
     events.forEach(e => { if (e.ip !== 'unknown') ips.add(e.ip); });
     guestbook.entries.forEach(e => { if (e.ip !== 'unknown') ips.add(e.ip); });
@@ -428,6 +446,7 @@ async function getDashboard() {
     return ok({
         generatedAt: new Date().toISOString(),
         totalRawItems: rawEvents.length,
+        truncated,
         events,
         geo,
         guestbook
@@ -526,7 +545,7 @@ async function getCommands(params) {
 
 function groupChatSessions(items) {
     items.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
-    const sessionMap = {};
+    const sessionMap = Object.create(null);
     items.forEach(chat => {
         const sid = chat.sessionId || 'unknown';
         if (!sessionMap[sid]) {
@@ -658,7 +677,7 @@ async function getWinStats() {
     const cvEvents = items.filter(i => i.type === 'win-cv');
 
     // One session-end per sessionId (the site logs it more than once)
-    const sessionMap = {};
+    const sessionMap = Object.create(null);
     items.filter(i => i.type === 'win-session').forEach(s => {
         const d = toNumber(s.durationMs) ?? 0;
         const key = s.sessionId || s.pk;

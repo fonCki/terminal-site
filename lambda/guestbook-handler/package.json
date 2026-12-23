@@ -1,0 +1,10 @@
+{
+  "name": "terminal-guestbook-handler",
+  "version": "2.0.0",
+  "description": "Guestbook and hit counter for the Windows 95 site",
+  "main": "index.js",
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.700.0",
+    "@aws-sdk/lib-dynamodb": "^3.700.0"
+  }
+}

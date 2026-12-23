@@ -1,12 +1,22 @@
 const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
 const { PutCommand, DynamoDBDocumentClient } = require('@aws-sdk/lib-dynamodb');
 const crypto = require('crypto');
+const { takeSlot, rateKey } = require('./rate-limit');
 
-const client = new DynamoDBClient({});
+const client = new DynamoDBClient({ maxAttempts: 2 });
 const docClient = DynamoDBDocumentClient.from(client);
 
 const TABLE_NAME = process.env.DYNAMODB_TABLE || 'terminal-site-logs';
 const MAX_BODY_BYTES = 32 * 1024;
+
+// Ceilings on stored events, per caller and in total, so the table cannot
+// be filled by one sender.
+const EVENTS_PER_IP_PER_DAY = 1000;
+const EVENTS_PER_DAY = 30000;
+
+// Stored events expire after this long (takes effect once time-to-live is
+// enabled on the table for the attribute "ttl").
+const RETENTION_DAYS = 400;
 
 // Allowed origins for CORS and security
 const ALLOWED_ORIGINS = [
@@ -32,21 +42,24 @@ const COMMON_FIELDS = { sessionId: str(64) };
 const FIELDS_BY_TYPE = {
     'visit': {},
     'command': { command: str(1100) },
-    'chat': { userMessage: str(4000), botResponse: str(8000) },
     'win-visit': { userAgent: str(400), referrer: str(300), screenWidth: num(), screenHeight: num() },
     'win-click': { element: str(100), target: str(200), action: str(100) },
     'win-window': { appName: str(100), action: str(100) },
-    'win-chat': { userMessage: str(4000), botResponse: str(8000) },
     'win-cv': { action: str(100), pageNumber: num() },
     'win-session': { durationMs: num(), duration: num(), durationFormatted: str(40) }
 };
+
+// Chat transcripts are written by the chat Lambda itself. A browser reporting
+// one is acknowledged and ignored, so nobody can forge a conversation.
+const SERVER_ONLY_TYPES = new Set(['chat', 'win-chat']);
 
 const LOCATION_FIELDS = ['country', 'countryCode', 'city', 'region'];
 
 function cleanValue(value, spec) {
     if (spec.kind === 'string') {
         if (typeof value !== 'string') return undefined;
-        return value.slice(0, spec.max);
+        // Control characters carry no meaning here and bloat the stored record.
+        return value.replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, '').slice(0, spec.max);
     }
     if (spec.kind === 'number') {
         const n = typeof value === 'number' ? value : (typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN);
@@ -59,7 +72,7 @@ function cleanLocation(location) {
     if (!location || typeof location !== 'object' || Array.isArray(location)) return undefined;
     const out = {};
     for (const key of LOCATION_FIELDS) {
-        if (typeof location[key] === 'string') out[key] = location[key].slice(0, 80);
+        if (typeof location[key] === 'string') out[key] = location[key].replace(/[\u0000-\u001F\u007F-\u009F]/g, '').slice(0, 80);
     }
     return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -147,6 +160,9 @@ exports.handler = async (event) => {
 
     const { body } = parsed;
     const type = body.type;
+    if (SERVER_ONLY_TYPES.has(type)) {
+        return { statusCode: 200, headers, body: JSON.stringify({ success: true }) };
+    }
     if (typeof type !== 'string' || !Object.prototype.hasOwnProperty.call(FIELDS_BY_TYPE, type)) {
         return { statusCode: 400, headers, body: JSON.stringify({ error: 'Invalid log type' }) };
     }
@@ -155,6 +171,19 @@ exports.handler = async (event) => {
         const now = Date.now();
         const ip = sourceIp(event);
 
+        // Over the ceiling the event is acknowledged and dropped. If the
+        // counter itself fails the event is still stored.
+        let allowed = true;
+        try {
+            allowed = (await takeSlot(`log#${rateKey(ip)}`, EVENTS_PER_IP_PER_DAY, 86400))
+                && (await takeSlot('log#all', EVENTS_PER_DAY, 86400));
+        } catch (error) {
+            console.error('Rate counter failed:', error.name, error.message);
+        }
+        if (!allowed) {
+            return { statusCode: 200, headers, body: JSON.stringify({ success: true }) };
+        }
+
         // Server-set fields come last so a client can never replace them.
         const item = {
             ...pickFields(type, body),
@@ -162,7 +191,8 @@ exports.handler = async (event) => {
             sk: ip,
             type,
             ip,
-            timestamp: new Date(now).toISOString()
+            timestamp: new Date(now).toISOString(),
+            ttl: Math.floor(now / 1000) + RETENTION_DAYS * 86400
         };
 
         await docClient.send(new PutCommand({ TableName: TABLE_NAME, Item: item }));

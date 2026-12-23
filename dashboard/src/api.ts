@@ -124,17 +124,21 @@ export interface Geo {
 
 export interface GuestbookEntry {
   id: string;
+  key: string;
   name: string;
   message: string;
   ts: string;
   ip: string;
   approved: boolean;
+  hidden: boolean;
   seed: boolean;
 }
 
 export interface DashboardResponse {
   generatedAt: string;
   totalRawItems: number;
+  // True when older events were left out to keep the response small
+  truncated?: boolean;
   events: RawEvent[];
   geo: Record<string, Geo>;
   guestbook: {
@@ -142,6 +146,22 @@ export interface DashboardResponse {
     entries: GuestbookEntry[];
     error?: string;
   };
+}
+
+// Approve or hide a guestbook entry. Entries stay off the public page until approved.
+export async function moderateGuestbook(key: string, decision: 'approve' | 'hide'): Promise<void> {
+  const token = getAuthToken();
+  if (!token) throw new Error('Not authenticated');
+  const response = await fetch(`${API_BASE}/guestbook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'moderate', key, decision }),
+  });
+  if (response.status === 401) {
+    clearAuth();
+    throw new Error('Session expired');
+  }
+  if (!response.ok) throw new Error(`Could not update the entry (${response.status})`);
 }
 
 export const api = {

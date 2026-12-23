@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Activity, BookOpen, ChevronDown, ChevronRight, MessageSquare, Search, Users } from 'lucide-react';
-import type { Geo, GuestbookEntry, Site } from './api';
+import { moderateGuestbook, type Geo, type GuestbookEntry, type Site } from './api';
 import {
   KIND_LABEL, fmtDate, fmtDateTime, formatDuration, localDay, relative,
   type ChatThread, type FeedEvent, type Kind, type Session, type Stats, type Visitor,
@@ -312,22 +312,45 @@ function ThreadDetail({ t, common }: { t: ChatThread; common: Common }) {
 // Guestbook
 // ---------------------------------------------------------------------------
 
-export function GuestbookView({ entries, visitorCount, error, common }: { entries: GuestbookEntry[]; visitorCount: number; error?: string; common: Common }) {
+export function GuestbookView({ entries, visitorCount, error, common, onChanged }: { entries: GuestbookEntry[]; visitorCount: number; error?: string; common: Common; onChanged: () => void }) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
   const real = entries.filter(e => !e.seed);
   const seed = entries.filter(e => e.seed);
+  const pending = real.filter(e => !e.approved && !e.hidden);
+
+  const decide = async (entry: GuestbookEntry, decision: 'approve' | 'hide') => {
+    setBusy(entry.id);
+    setFailure(null);
+    try {
+      await moderateGuestbook(entry.key, decision);
+      onChanged();
+    } catch (err) {
+      setFailure(err instanceof Error ? err.message : 'Could not update the entry');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // Entries waiting for a decision come first
+  const ordered = [...pending, ...real.filter(e => e.approved || e.hidden), ...seed];
+
   return (
     <section className="guestbook">
       <div className="kpis compact">
         <Kpi label="Real signatures" value={real.length} />
+        <Kpi label="Waiting for approval" value={pending.length} sub="not shown on the site yet" />
         <Kpi label="Seed entries (1997 jokes)" value={seed.length} />
-        <Kpi label="Win95 hit counter" value={visitorCount} sub="incremented on each Win95 load" />
+        <Kpi label="Win95 hit counter" value={visitorCount} sub="one count per visitor per hour" />
       </div>
       {error && <p className="warn">Guestbook could not be read: {error}</p>}
+      {failure && <p className="warn">{failure}</p>}
       {real.length === 0 ? <Empty icon={<BookOpen size={40} />}>No real signatures yet</Empty> : (
         <div className="entries">
-          {[...real, ...seed].map(e => {
+          {ordered.map(e => {
             const v = common.visitorsByIp.get(e.ip);
             const time = new Date(e.ts).getTime();
+            const state = e.hidden ? 'hidden' : e.approved ? 'public' : 'pending';
             return (
               <div key={e.id} className={`entry ${e.seed ? 'seed' : ''}`}>
                 <div className="entry-head">
@@ -335,8 +358,15 @@ export function GuestbookView({ entries, visitorCount, error, common }: { entrie
                   {e.seed ? <span className="tag">seed</span> : <IpLink ip={e.ip} onSelect={common.onSelectIp} me={common.myIps.has(e.ip)} bot={v?.botReason} />}
                   {!e.seed && <Location geo={common.geo[e.ip]} ip={e.ip} />}
                   <span className="dim"><Time time={time} mode="datetime" /> · {relative(time)}</span>
+                  {!e.seed && <span className={`tag ${state === 'pending' ? 'bot' : state === 'public' ? 'returning' : ''}`}>{state}</span>}
                 </div>
                 <p>{e.message}</p>
+                {!e.seed && (
+                  <div className="entry-actions">
+                    {state !== 'public' && <button className="btn" disabled={busy === e.id} onClick={() => decide(e, 'approve')}>Approve</button>}
+                    {state !== 'hidden' && <button className="btn" disabled={busy === e.id} onClick={() => decide(e, 'hide')}>Hide</button>}
+                  </div>
+                )}
               </div>
             );
           })}
@@ -350,7 +380,7 @@ export function GuestbookView({ entries, visitorCount, error, common }: { entrie
 // Stats
 // ---------------------------------------------------------------------------
 
-export function StatsView({ stats, feedCount, generatedAt }: { stats: Stats; feedCount: number; generatedAt: string }) {
+export function StatsView({ stats, feedCount, generatedAt, truncated = false }: { stats: Stats; feedCount: number; generatedAt: string; truncated?: boolean }) {
   const [range, setRange] = useState<30 | 90 | 0>(90);
   const daily = useMemo(() => {
     if (!range) return stats.daily;
@@ -371,7 +401,7 @@ export function StatsView({ stats, feedCount, generatedAt }: { stats: Stats; fee
         <Kpi label="Chat messages" value={s.terminal.chatMessages + s.win95.chatMessages} sub={`${s.terminal.chatVisitors + s.win95.chatVisitors} visitors chatted`} />
         <Kpi label="CV opened" value={s.win95.cvOpened} sub={`${s.win95.cvDownloaded} downloaded`} />
         <Kpi label="Guestbook" value={s.win95.guestbook} sub="real signatures" />
-        <Kpi label="Events stored" value={feedCount} sub={`fetched ${new Date(generatedAt).toLocaleTimeString()}`} />
+        <Kpi label="Events stored" value={feedCount} sub={`${truncated ? 'newest only, older ones left out · ' : ''}fetched ${new Date(generatedAt).toLocaleTimeString()}`} />
       </div>
 
       <div className="grid2">
