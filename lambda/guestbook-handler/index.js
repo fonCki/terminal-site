@@ -7,6 +7,7 @@ const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({ maxAttempts: 
 
 const TABLE_NAME = process.env.DYNAMODB_TABLE || 'terminal-site-guestbook';
 const TOKEN_SECRET = process.env.TOKEN_SECRET;
+const REQUIRE_APPROVAL = process.env.REQUIRE_APPROVAL === 'true';
 
 const MAX_BODY_BYTES = 4 * 1024;
 const NAME_MIN = 2;
@@ -17,7 +18,7 @@ const PUBLIC_ENTRIES = 50;
 
 // Limits on writes. Counters live in the same table and expire on their own.
 const ENTRIES_PER_IP_PER_DAY = 3;
-// Entries wait for approval, so the daily total only has to stop a flood.
+// The daily total only has to stop a flood.
 const ENTRIES_PER_DAY = 300;
 const VISITS_PER_IP_PER_HOUR = 1;
 
@@ -140,8 +141,8 @@ function publicEntry(item) {
     };
 }
 
-// Newest approved entries. Entries waiting for approval, and hidden ones,
-// are never returned here.
+// Newest public entries. Hidden ones, and any held back for approval, are
+// never returned here.
 async function getPublicEntries() {
     const entries = [];
     let ExclusiveStartKey;
@@ -173,7 +174,9 @@ async function addEntry(name, message, ip) {
         message,
         timestamp,
         ip,
-        approved: false,
+        // Entries are public straight away. One can be hidden afterwards from
+        // the dashboard. Set REQUIRE_APPROVAL=true to hold them back first.
+        approved: !REQUIRE_APPROVAL,
         hidden: false
     };
     await docClient.send(new PutCommand({
@@ -277,7 +280,7 @@ exports.handler = async (event) => {
         }
 
         const entry = await addEntry(name, message, ip);
-        return reply(201, { success: true, pending: true, entry });
+        return reply(201, { success: true, pending: REQUIRE_APPROVAL, entry });
     } catch (error) {
         console.error('Guestbook error:', error.name, error.message);
         return reply(500, { error: 'Internal server error' });
